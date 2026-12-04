@@ -1,3 +1,5 @@
+#include <vector>
+#include <algorithm>
 #include <turbojpeg.h>
 #include <fcntl.h>
 #include <linux/videodev2.h>
@@ -109,7 +111,7 @@ int run_camera_publisher()
     // 5. 创建发布者，设置可见性和消息 schema
     xbus::TopicOptions topic;
     topic.visibility = xbus::Visibility::HubLink;
-    topic.schema = xbus::schema::hash("camera.h264.annexb@v1");
+    topic.schema = xbus::schema::hash("camera.h264.timed@v1");
     xbus::SimplePublisher publisher(*node, settings.text("XBUS_TOPIC"), topic);
     // 6. 广播主题，等待订阅者连接；超时 5 秒。
     if (!publisher.advertise(Clock::now() + std::chrono::seconds(5)))
@@ -133,7 +135,12 @@ int run_camera_publisher()
     if(recovery && !frame.is_keyframe) { ++dropped; return; }
     if(frame.size>8*1024*1024) throw std::runtime_error("H264 AU exceeds 8 MiB");
     // 一条消息只包含一个完整 Annex-B AU；不附加历史 JPEG 协议头。
-    auto buffer=xbus::SharedBuffer::copy_of(frame.data,frame.size);
+    // H26T：24 字节版本化头，序号与源 PTS 为小端 u64。
+    std::vector<unsigned char> message(24+frame.size,0);
+    message[0]='H';message[1]='2';message[2]='6';message[3]='T';message[4]=1;
+    for(unsigned i=0;i<8;++i){message[8+i]=(static_cast<uint64_t>(published)>>(8*i))&255;message[16+i]=(frame.pts_ns>>(8*i))&255;}
+    std::copy(frame.data,frame.data+frame.size,message.begin()+24);
+    auto buffer=xbus::SharedBuffer::copy_of(message.data(),message.size());
     if(publisher.publish(std::move(buffer))) { ++published; if(frame.is_keyframe) recovery=false; }
     else { ++dropped; recovery=true; encoder.requestKeyframe(); } }));
     auto last_frame = Clock::now(), report = last_frame;
