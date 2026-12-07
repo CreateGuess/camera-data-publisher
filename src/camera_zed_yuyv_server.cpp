@@ -1,22 +1,15 @@
-#include <vector>
+#include "video_settings.hpp"
 #include <algorithm>
 #include <turbojpeg.h>
-#include <fcntl.h>
 #include <linux/videodev2.h>
-#include <poll.h>
-#include <sys/ioctl.h>
-#include <sys/mman.h>
-#include <unistd.h>
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdarg>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <cerrno>
-#include <limits>
 #include <mutex>
+#include <thread>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -33,9 +26,15 @@ namespace
 {
   using Clock = std::chrono::steady_clock;
   using camera_data::V4L2Camera;
+
+  // 收到 SIGINT/SIGTERM 信号后，只设置退出标志
   volatile std::sig_atomic_t interrupted = 0;
+  /** @brief 信号上下文只写标志，不执行日志、加锁或设备清理。 */
   void signal_handler(int) { interrupted = 1; }
+
+  /** @brief 返回本机单调时钟纳秒，仅用于帧龄计算，不用于跨机时钟比较。 */
   int64_t now_ns() { return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(); }
+  /** @brief 将一条格式化诊断写入标准错误；由正常线程上下文调用。 */
   void logmsg(const char *fmt, ...)
   {
     va_list a;
@@ -56,12 +55,19 @@ namespace
     const uint8_t *readData() const noexcept override { return bytes_.data(); }
     uint8_t *writeData() noexcept override { return bytes_.data(); }
   };
+  /** @brief 将底层失败状态转为异常，让当前采集作用域统一释放资源。 */
   void check(vision::Status s)
   {
     if (!s.ok())
       throw std::runtime_error(s.message);
   }
 }
+/**
+ * @brief 组装 V4L2、RGA、MPP 与 XBus，并在参数修改时重建采集链路。
+ * @return 正常退出为 0；配置、设备、编码或通信初始化失败为 1。
+ * @details 主线程独占相机和转换器；编码 worker 执行编码及发布；
+ * Service 处理线程只校验和排队，禁止在该线程直接销毁硬件资源。
+ */
 int run_camera_publisher()
 {
   try
@@ -74,13 +80,13 @@ int run_camera_publisher()
     const auto settings = camera_data::PublisherConfig::load(config_path);
     settings.applyEnvironment();
     logmsg("配置文件: %s", config_path.string().c_str());
-    const int w = settings.integer("CAP_W", 2, 4096);
-    const int h = settings.integer("CAP_H", 2, 2160);
-    const int fps = settings.integer("CAP_FPS", 1, 60);
+    int w = settings.integer("CAP_W", 2, 4096);
+    int h = settings.integer("CAP_H", 2, 2160);
+    int fps = settings.integer("CAP_FPS", 1, 60);
     if (w % 2 || h % 2)
       throw std::runtime_error("Width and height must be even");
-    const int bitrate = settings.integer("BITRATE_BPS", 10000, 100000000);
-    const int gop = settings.integer("GOP", 1, 600);
+    int bitrate = settings.integer("BITRATE_BPS", 10000, 100000000);
+    int gop = settings.integer("GOP", 1, 600);
     const int max_age = settings.integer("MAX_FRAME_AGE_MS", 1, 10000);
     // 3. 打开摄像头设备，协商分辨率、像素格式和帧率
     const auto format = settings.text("CAP_FORMAT");
@@ -99,9 +105,6 @@ int run_camera_publisher()
     } decoder;
     if (mjpg && !(decoder.handle = tjInitDecompress()))
       throw std::runtime_error("创建 MJPG 解码器失败");
-    V4L2Camera camera;
-    if (!camera.open_dev(settings.text("CAMERA_DEVICE"), w, h, fps, mjpg ? V4L2_PIX_FMT_MJPEG : V4L2_PIX_FMT_YUYV))
-      return 1;
     // 4. 连接 xbus Hub
     xbus::NodeOptions options;
     options.name = "camera_data_publisher";
@@ -113,9 +116,71 @@ int run_camera_publisher()
     topic.visibility = xbus::Visibility::HubLink;
     topic.schema = xbus::schema::hash("camera.h264.timed@v1");
     xbus::SimplePublisher publisher(*node, settings.text("XBUS_TOPIC"), topic);
-    // 6. 广播主题，等待订阅者连接；超时 5 秒。
+    // 6. 向本机 Hub 注册视频话题；成功不代表远端订阅已传播或已收到视频。
     if (!publisher.advertise(Clock::now() + std::chrono::seconds(5)))
       throw std::runtime_error("Cannot advertise topic");
+    // Service 回调仅排队；主采集线程完成重建后应答。
+    struct Control final : xbus::IReqHandler {
+      // mutex 保护请求正文、查询缓存和异步应答句柄，采集线程与 Service 线程共用。
+      // pending 为尚未应用的目标；current 为查询快照，重建期间可能仍是旧参数。
+      std::mutex mutex; std::string pending, current;
+      std::shared_ptr<xbus::ReplySink> reply;
+      /**
+       * @brief 查询参数或接纳一次修改请求，不在回调中访问相机硬件。
+       * @param request get 或五个整数的文本；不超过 128 字节。
+       * @param response SDK 提供的应答通道，修改请求保留到重建完成。
+       * @return 查询与拒绝同步返回 Ok；修改返回 Pending，由 complete 完成。
+       * @details ReqStatus 表示传输完成状态；业务状态 400 表示参数非法，409 表示忙。
+       */
+      xbus::ReqStatus handle(xbus::SharedBuffer request,std::shared_ptr<xbus::ReplySink> response) override {
+        std::lock_guard<std::mutex> lock(mutex);
+        if(request.size()>128) {response->set_status(400);return xbus::ReqStatus::Ok;}
+        std::string text(reinterpret_cast<const char*>(request.data()),request.size());
+        if(text=="get") { response->write(xbus::SharedBuffer::copy_of(current.data(),current.size())); return xbus::ReqStatus::Ok; }
+        try { VideoSettings::parse(text); } catch(...) {response->set_status(400);return xbus::ReqStatus::Ok;}
+        if(reply) {response->set_status(409);return xbus::ReqStatus::Ok;}
+        pending=text;reply=response;return xbus::ReqStatus::Pending;
+      }
+      /**
+       * @brief 更新查询缓存，并完成仍持有的修改请求；无请求时只更新缓存。
+       * @param code 业务结果：0 成功、500 重建失败、503 正在停止。
+       * @param text 当前配置快照；参数单位与 VideoSettings 一致。
+       */
+      void complete(int code,const std::string& text) {
+        std::lock_guard<std::mutex> lock(mutex); current=text;
+        if(reply) {reply->set_status(code);reply->write(xbus::SharedBuffer::copy_of(text.data(),text.size()));reply->finish();reply.reset();}
+      }
+    };
+    VideoSettings active{w,h,fps,bitrate,gop}, previous=active;
+    auto control=std::make_shared<Control>(); control->current=active.encode();
+    const auto service=settings.text("XBUS_TOPIC")+".config";
+    // Service 缺省仅本机可见，必须显式允许 HubLink 导出配置接口。
+    if(!node->register_service(service,control,xbus::schema::hash("camera.video.config@v1"),
+                               xbus::Visibility::HubLink)) throw std::runtime_error("配置 Service 注册失败");
+    // 注册调用成功仅代表提交成功，必须等待 Hub 确认服务已注册。
+    const auto registration_deadline=Clock::now()+std::chrono::seconds(5);
+    while(!interrupted && Clock::now()<registration_deadline) {
+      const auto registered=node->registration_status(xbus::wire::NameKind::Service,service);
+      if(registered.state==xbus::RegistrationState::Registered) break;
+      if(registered.state==xbus::RegistrationState::Rejected)
+        throw std::runtime_error("配置 Service 被 Hub 拒绝："+service+"，错误码="+std::to_string(static_cast<int>(registered.code)));
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if(node->registration_status(xbus::wire::NameKind::Service,service).state!=xbus::RegistrationState::Registered)
+      throw std::runtime_error("配置 Service 注册未确认："+service);
+    logmsg("配置 Service 已注册: %s (camera.video.config@v1, visibility=HubLink)",service.c_str());
+    // changing：当前作用域正在试运行新目标，失败后允许恢复 previous 一次。
+    // rollback：当前作用域已恢复旧目标，下一次统计周期向原请求返回失败。
+    // 这些标志只由主线程访问；Service 回调通过 pending/reply 交接请求。
+    bool changing=false, rollback=false;
+    // 外层每轮拥有一套相机、内存池、归一化器和编码器。
+    // 离开 try 作用域先析构旧资源，再进入下一轮，避免同时占用同一个设备。
+    while(!interrupted) {
+    try {
+    w=active.width; h=active.height; fps=active.fps; bitrate=active.bitrate; gop=active.gop;
+    V4L2Camera camera;
+    if (!camera.open_dev(settings.text("CAMERA_DEVICE"), w, h, fps, mjpg ? V4L2_PIX_FMT_MJPEG : V4L2_PIX_FMT_YUYV))
+      throw std::runtime_error("相机重新配置失败");
     // 7. 池复用对齐 NV12 内存；声明顺序保证编码器先析构，池和发布者后析构。
     vision::FramePool pool(std::make_shared<vision::RkFrameAllocator>(), {8});
     vision::RkFrameNormalizer normalizer({vision::PixelFormat::NV12, uint32_t(w), uint32_t(h)}, pool);
@@ -149,10 +214,20 @@ int run_camera_publisher()
     // 9. 采集循环不等待编码完成；内部有界队列满时丢弃尚未编码的原始帧。
     while (!interrupted)
     {
+      {
+        std::lock_guard<std::mutex> lock(control->mutex);
+        if(!control->pending.empty()) break;
+      }
       // 按真实统计间隔计算速率；放在循环入口，丢帧或采集等待也能更新统计。
       const auto now = Clock::now();
       const double seconds = std::chrono::duration<double>(now - report).count();
-      if (seconds >= 1.0) {
+      if (seconds >= 1.0)
+      {
+        // 以首个统计周期作为重建应答时机；这是配置应用结果，
+        // 不证明浏览器已收到画面，也不是设备实际协商帧率的测量值。
+        control->complete(rollback?500:0,active.encode());
+        rollback=false;
+        changing=false;
         const auto sent = published.load();
         const auto lost = dropped.load();
         logmsg("interval=%.2fs capture_fps=%.1f publish_fps=%.1f dropped_per_s=%.1f",
@@ -251,13 +326,31 @@ int run_camera_publisher()
         ++dropped;
       else
         check(s);
-
     }
-    // 10. 停止提交后排空已接收任务，再关闭编码器和 xbus，避免回调访问失效对象。
+    // 10. 停止提交后先 flush 已接纳的任务，再 stop 并等待 worker。
+    // 重建时保留 XBus 节点和发布者；只有整个程序退出才关闭节点。
+    // 这样编码回调结束前仍能安全访问 publisher、计数器与 recovery。
     auto flushed = encoder.flush();
     auto stopped = encoder.stop();
     check(flushed);
     check(stopped);
+    } catch(const std::exception& error) {
+      logmsg("采集配置失败: %s",error.what());
+      if(!changing) {control->complete(500,active.encode());throw;}
+      // 新模式被驱动或编码器拒绝：恢复上一配置再试一次。
+      // 恢复阶段 changing 为 false，再失败就上抛，防止无限重建。
+      active=previous; changing=false; rollback=true;
+      continue;
+    }
+    {
+      std::lock_guard<std::mutex> lock(control->mutex);
+      // 已取消且尚未应用的请求直接丢弃；已经开始重建的请求不在此处中断硬件。
+      if(control->reply && control->reply->canceled()) {control->pending.clear();control->reply->finish_status(xbus::ReqStatus::Canceled);control->reply.reset();}
+      if(!control->pending.empty()) { previous=active; active=VideoSettings::parse(control->pending); control->pending.clear(); changing=true; }
+    }
+    }
+    node->unregister_service(service);
+    control->complete(503,active.encode());
     node->shutdown();
     return 0;
   }

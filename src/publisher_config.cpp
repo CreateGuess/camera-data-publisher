@@ -19,6 +19,12 @@ namespace camera_data
             return value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
         }
     }
+    /**
+     * @brief 严格读取键值配置，不执行 shell、变量展开或环境变量回退。
+     * @param file 配置绝对路径，由 executableConfigPath 定位。
+     * @return 包含全部必填键及可选 ENV.* 键的配置快照。
+     * @throws std::runtime_error 文件不可读、未知键、重复键、空值或缺失必填键。
+     */
     PublisherConfig PublisherConfig::load(const std::filesystem::path &file)
     {
         std::ifstream input(file);
@@ -61,6 +67,7 @@ namespace camera_data
             config.text(key); // 缺失项立即报错，不悄悄使用旧环境变量。
         return config;
     }
+    /** @brief 返回配置内部字符串引用；配置对象必须比该引用存活更久，缺失键抛异常。 */
     const std::string &PublisherConfig::text(const std::string &key) const
     {
         auto it = values_.find(key);
@@ -68,6 +75,7 @@ namespace camera_data
             throw std::runtime_error("缺少配置项: " + key);
         return it->second;
     }
+    /** @brief 完整解析十进制整数并校验闭区间 [lo, hi]，拒绝溢出和尾随字符。 */
     int PublisherConfig::integer(const std::string &key, int lo, int hi) const
     {
         const auto &value = text(key);
@@ -85,6 +93,7 @@ namespace camera_data
             throw std::runtime_error("配置超出范围或含多余字符: " + key);
         return static_cast<int>(number);
     }
+    /** @brief 在线程启动和 Node 连接前写入 ENV.*，避免依赖库先缓存旧环境。 */
     void PublisherConfig::applyEnvironment() const
     {
         for (const auto &item : values_)
@@ -100,6 +109,7 @@ namespace camera_data
                 throw std::runtime_error("设置环境变量失败: " + name);
         }
     }
+    /** @brief 基于真实可执行文件目录定位部署配置，工作目录改变不会影响结果。 */
     std::filesystem::path executableConfigPath()
     {
 #ifdef __linux__
