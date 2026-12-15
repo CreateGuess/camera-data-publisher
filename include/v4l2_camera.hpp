@@ -15,17 +15,24 @@
 #include <string>
 #include <vector>
 
-namespace camera_data {
-// 采集缓冲区由驱动所有；grab 到 release 之间数据有效，禁止跨 release 保留指针。
-inline int64_t camera_now_ns() {
- return std::chrono::duration_cast<std::chrono::nanoseconds>(
-   std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-inline void camera_log(const char* fmt, ...) {
- va_list args; va_start(args, fmt); vfprintf(stderr, fmt, args);
- va_end(args); fputc('\n', stderr);
-}
-constexpr uint32_t kPixelFormat = V4L2_PIX_FMT_YUYV;
+namespace camera_data
+{
+  // 采集缓冲区由驱动所有；grab 到 release 之间数据有效，禁止跨 release 保留指针。
+  inline int64_t camera_now_ns()
+  {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+  inline void camera_log(const char *fmt, ...)
+  {
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(stderr, fmt, args);
+    va_end(args);
+    fputc('\n', stderr);
+  }
+  constexpr uint32_t kPixelFormat = V4L2_PIX_FMT_YUYV;
 
   class V4L2Camera
   {
@@ -53,7 +60,7 @@ constexpr uint32_t kPixelFormat = V4L2_PIX_FMT_YUYV;
         return false;
       }
       camera_log("✓ 采集启动: %s %dx%d (请求 %dfps, 编码 H.264 后发布)",
-             dev.c_str(), w_, h_, fps);
+                 dev.c_str(), w_, h_, fps);
       return true;
     }
 
@@ -201,7 +208,8 @@ constexpr uint32_t kPixelFormat = V4L2_PIX_FMT_YUYV;
 
       // 2. 调用ioctl函数向摄像头驱动请求指定的视频格式，如果失败则返回false
       // VIDIOC_S_FMT：协商视频格式
-      if (ioctl(fd_, VIDIOC_S_FMT, &fmt) < 0) {
+      if (ioctl(fd_, VIDIOC_S_FMT, &fmt) < 0)
+      {
         camera_log("VIDIOC_S_FMT 请求 %dx%d YUYV 失败: %s", w, h, strerror(errno));
         return false;
       }
@@ -218,7 +226,8 @@ constexpr uint32_t kPixelFormat = V4L2_PIX_FMT_YUYV;
       w_ = (int)fmt.fmt.pix.width;
       h_ = (int)fmt.fmt.pix.height;
       stride_ = fmt.fmt.pix.bytesperline;
-      if (w_ != w || h_ != h || (pix_fmt == V4L2_PIX_FMT_YUYV && stride_ < size_t(w_) * 2)) {
+      if (w_ != w || h_ != h || (pix_fmt == V4L2_PIX_FMT_YUYV && stride_ < size_t(w_) * 2))
+      {
         camera_log("尺寸或步长不匹配: 请求 %dx%d, 实际 %dx%d, stride=%zu, 最小=%zu",
                    w, h, w_, h_, size_t(stride_), size_t(w_) * 2);
         return false;
@@ -240,7 +249,7 @@ constexpr uint32_t kPixelFormat = V4L2_PIX_FMT_YUYV;
       if (ioctl(fd_, VIDIOC_G_PARM, &parm) == 0 &&
           parm.parm.capture.timeperframe.numerator)
         camera_log("实际协商 FPS: %.2f", double(parm.parm.capture.timeperframe.denominator) /
-                                         parm.parm.capture.timeperframe.numerator);
+                                             parm.parm.capture.timeperframe.numerator);
       else
         camera_log("无法确认实际协商 FPS");
 
@@ -296,6 +305,5 @@ constexpr uint32_t kPixelFormat = V4L2_PIX_FMT_YUYV;
     int cur_index_ = -1;
     std::vector<Buf> bufs_;
   };
-
 
 } // namespace camera_data
